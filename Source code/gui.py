@@ -4,7 +4,7 @@ The interface is drawn on a single Tk canvas in the design sheet's own coordinat
 space (4400 x 3027) and scaled uniformly to the window, so every panel, stroke and
 glyph keeps the layout ratio of 页面设计/*.png.
 
-Typography: one Chinese family and one Latin family, selectable in 个性化设置.
+Typography: one Chinese family and one Latin family, selectable in 设置.
 The bundled OPPO Sans files are the default; users may add font files of their
 own, and files sharing one typographic family (multiple weights) are treated as
 a single set from which each text role picks the nearest weight. Both families
@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -179,6 +180,14 @@ ENGINE = ENGINE_DIR / "realesrgan-ncnn-vulkan.exe"
 MODEL_DIR = ENGINE_DIR / "models"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 FORMATS = ("png", "jpg", "webp")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
+ENGINE_FAILURE_MARKERS = ("vkQueueSubmit failed",)
+PROGRESS_INTERVAL = 0.08  # seconds: worker emits progress at most ~12 times/s
+EVENT_BATCH = 64          # _drain_events: max worker events handled per tick
+EVENT_BUDGET = 0.008      # _drain_events: max seconds spent per tick
+REPORT_DELAY = 0.35       # let the bars settle at 100% before switching to the report
+REPORT_ANIM = 0.55        # progress -> task report choreography duration (seconds)
 HISTORY_FILE = Path(os.environ.get("APPDATA", Path.home())) / "RealESRGAN_GUI" / "folders.json"
 SETTINGS_FILE = Path(os.environ.get("APPDATA", Path.home())) / "RealESRGAN_GUI" / "settings.json"
 USER_FONT_DIR = Path(os.environ.get("APPDATA", Path.home())) / "RealESRGAN_GUI" / "fonts"
@@ -205,6 +214,122 @@ def remember(history, kind, value):
     history[kind] = [value] + [p for p in history[kind] if p != value]
     history[kind] = history[kind][:10]
     save_history(history)
+
+
+# --------------------------------------------------------------------------- #
+# Alpha-PNG workaround for the bundled engine
+# --------------------------------------------------------------------------- #
+# realesrgan-ncnn-vulkan (2022-04-24) loses the Vulkan device on NVIDIA as soon
+# as an input PNG carries alpha (vkQueueSubmit failed -4): the process still
+# exits 0 but every output is black. RGB inputs are fine. The GUI therefore
+# feeds the engine RGB copies and puts the original alpha back afterwards.
+def png_has_alpha(path):
+    """True when the PNG carries transparency (colour type 4/6 or a tRNS chunk)."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(33)
+            if len(head) < 26 or head[:8] != PNG_SIGNATURE:
+                return False
+            color_type = head[25]
+            if color_type in (4, 6):
+                return True
+            if color_type != 3 or len(head) < 33:
+                return False
+            while True:
+                chunk = handle.read(8)
+                if len(chunk) < 8:
+                    return False
+                length, kind = int.from_bytes(chunk[:4], "big"), chunk[4:8]
+                if kind == b"tRNS":
+                    return True
+                if kind in (b"IDAT", b"IEND"):
+                    return False
+                handle.seek(length + 4, 1)
+    except OSError:
+        return False
+
+
+def _pil_image():
+    from PIL import Image
+    # These are the user's own full-resolution inputs, not untrusted thumbnails;
+    # some outputs exceed Pillow's 178 MP "decompression bomb" default.
+    Image.MAX_IMAGE_PIXELS = None
+    return Image
+
+
+def rgb_copy_without_alpha(source, target):
+    """Save an RGB PNG copy for the engine. Returns True when the source alpha
+    is fully opaque, i.e. the copy is visually lossless and needs no restore."""
+    Image = _pil_image()
+    with Image.open(source) as image:
+        if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+            rgba = image.convert("RGBA")
+            opaque = rgba.getchannel("A").getextrema() == (255, 255)
+            rgb = rgba.convert("RGB")
+        else:
+            opaque = True
+            rgb = image.convert("RGB")
+        rgb.save(target, format="PNG", compress_level=1)
+    return opaque
+
+
+def restore_alpha(original, result, fmt):
+    """Put the original alpha back on an engine output (PNG / WebP outputs)."""
+    if fmt not in ("png", "webp"):
+        return
+    Image = _pil_image()
+    with Image.open(original) as source:
+        alpha = source.convert("RGBA").getchannel("A")
+    with Image.open(result) as output:
+        if output.mode == "RGBA":
+            return
+        rgb = output.convert("RGB")
+        size = output.size
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    rgb.putalpha(alpha.resize(size, resample))
+    temporary = result.with_name(result.name + ".tmp")
+    try:
+        if fmt == "webp":
+            rgb.save(temporary, format="WEBP", lossless=True)
+        else:
+            rgb.save(temporary, format="PNG")
+        os.replace(temporary, result)
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
+def format_size(num):
+    """Human-readable byte size using 1024-based units (same base as disk line)."""
+    num = max(0.0, float(num))
+    if num < 1024:
+        return f"{int(num)} B"
+    value = num
+    for unit in ("KB", "MB", "GB", "TB"):
+        value /= 1024.0
+        if value < 1024 or unit == "TB":
+            break
+    decimals = 2 if unit in ("GB", "TB") else 1
+    return f"{value:.{decimals}f} {unit}"
+
+
+def format_duration(seconds):
+    """'37 秒' / '2 分 31 秒' / '1 小时 5 分'."""
+    total = max(0, int(round(float(seconds))))
+    if total < 60:
+        return f"{total} 秒"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {secs} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes} 分"
+
+
+def ease_out_cubic(value):
+    value = max(0.0, min(1.0, float(value)))
+    return 1.0 - (1.0 - value) ** 3
 
 
 def available_models():
@@ -337,6 +462,7 @@ def disk_line(path):
 # Design sheet constants (all coordinates are the sheet's own pixels)
 # --------------------------------------------------------------------------- #
 DW, DH = 4400, 3027
+APP_VERSION = "1.0.1"
 CREAM, WHITE, BLACK, NAVY = "#f5f0e6", "#ffffff", "#111111", "#172c51"
 INK, YELLOW, RED, BLUE = "#080808", "#ffd100", "#e30613", "#0066cc"
 HOVER_FILL, DISABLED_INK = "#fff4c2", "#9a9488"
@@ -349,33 +475,33 @@ PANEL_PATH = (173, 625, 4227, 1241)
 PATH_ROWS = ((741, 919), (945, 1123))
 FIELD_X0, FIELD_X1 = 638, 3547
 ARROW_W = 96
-BROWSE_X0, BROWSE_X1 = 3595, 4152
+BROWSE_X0, BROWSE_X1 = 3595, 4112
 PATH_LABEL_X = 285
 PATH_TEXT_X = 678
 DROP_ROW = 132
 
-PANEL_MODEL = (173, 1298, 1327, 2073)
-MODEL_TITLE_CY = 1417
-COMBO_MODEL = (269, 1479, 1230, 1657)
-COMBO_SCALE = (269, 1794, 718, 1972)
-COMBO_FORMAT = (781, 1794, 1230, 1972)
-SCALE_LABEL_CY, SCALE_LABEL_X = 1731, 250
-FORMAT_LABEL_CY, FORMAT_LABEL_X = 1731, 777
+PANEL_MODEL = (173, 1298, 1327, 1915)
+MODEL_TITLE_CY = 1376
+COMBO_MODEL = (269, 1431, 1230, 1591)
+COMBO_SCALE = (269, 1704, 718, 1864)
+COMBO_FORMAT = (781, 1704, 1230, 1864)
+SCALE_LABEL_CY, SCALE_LABEL_X = 1649, 269
+FORMAT_LABEL_CY, FORMAT_LABEL_X = 1649, 781
 
-PANEL_SYS = (173, 2131, 1327, 2906)
-SYS_TITLE_CY = 2249
-SYS_BODY_X, SYS_BODY_CY0, SYS_PITCH = 308, 2337, 60.5
+PANEL_SYS = (173, 1971, 1327, 2906)
+SYS_TITLE_CY = 2089
+SYS_BODY_X, SYS_BODY_CY0, SYS_PITCH = 308, 2196, 73.0
 SYS_NAME_COL = 70  # 设计稿 GPU 名称列起点 378 ≈ 308+70（序号列右对齐到它）
 
 PANEL_PROG = (1379, 1298, 4227, 1915)
-BAR1 = (1496, 1491, 4107, 1591)
-BAR2 = (1496, 1712, 4107, 1813)
+BAR1 = (1496, 1491, 4112, 1591)
+BAR2 = (1496, 1712, 4112, 1813)
 PROG_LABEL1_CY, PROG_LABEL2_CY = 1436, 1657
-PROG_LABEL_X, PROG_VALUE_RIGHT = 1517, 4066
+PROG_LABEL_X, PROG_VALUE_RIGHT = 1496, 4112
 
 PANEL_FAIL = (1379, 1971, 3385, 2906)
 FAIL_TITLE_CY = 2089
-FAIL_LIST_X, FAIL_LIST_CY0, FAIL_PITCH, FAIL_COL_PITCH, FAIL_ROWS = 1548, 2201, 66, 516, 6
+FAIL_LIST_X, FAIL_LIST_CY0, FAIL_PITCH, FAIL_COL_PITCH, FAIL_ROWS = 1496, 2201, 66, 516, 6
 RETRY_BTN = (2075, 2655, 2632, 2833)
 EXPORT_BTN = (2700, 2655, 3257, 2833)
 
@@ -384,13 +510,13 @@ ACTION_BTNS = ((3555, 2089, 4112, 2266), (3555, 2349, 4112, 2526), (3555, 2609, 
 ICON_X, ICON_SIZE = 3606, 96
 ACTION_TEXT_RIGHT = 4069
 
-LOCK_TAG = (1067, 1319, 1306, 1423)
+LOCK_TAG = (1067, 1326, 1306, 1430)
 OVERLAY = (1095, 1368, 3090, 1989)
 OVERLAY_BORDER = 26
 
-# 个性化设置 — header button measured on 页面设计/细节修改/个性化设置按钮位置.png,
+# 设置（原“个性化设置”）— header button measured on 页面设计/细节修改/个性化设置按钮位置.png,
 # and the settings sheet it opens.
-PERSONAL_BTN = (3595, 368, 4152, 545)
+PERSONAL_BTN = (3595, 368, 4112, 545)
 PANEL_SETTINGS = (1140, 870, 3260, 2210)
 SET_TITLE_XY = (1236, 1024)
 SET_CN_LABEL_CY, SET_EN_LABEL_CY = 1130, 1450
@@ -415,8 +541,10 @@ TITLE_EN_XY = (790, 452)
 
 FS = {
     "title_cn": 146, "title_en": 146, "label": 63, "value": 61, "path": 54,
-    "button": 71, "sys_body": 50, "fail_item": 53, "lock": 46,
+    "button": 71, "sys_body": 50, "fail_item": 53, "fail_hint": 40, "lock": 46,
     "overlay": 244, "overlay_sub": 62, "prog_value": 66,
+    "report_label": 50, "report_big": 112, "report_sub": 52, "report_value": 104,
+    "report_hint": 40, "report_foot": 44,
 }
 
 STATE_LABELS = {
@@ -481,6 +609,7 @@ class App(tk.Tk):
         self.exporting = False
         self.state_name = "idle"
         self.status_var = tk.StringVar(value="等待开始…")
+        self._last_title = "Real-ESRGAN GUI"
 
         self._fonts = {}
         self._scale = 1.0
@@ -520,6 +649,16 @@ class App(tk.Tk):
         self._hw_gpus = []
         self._hw_disk = ""
         self._disk_clock = 0
+        self._bar_text_key = None
+        self._bar_label_text = "单张进度"
+        self._preparing = False
+        self._report = None
+        self._run_result = {}
+        self._run_started = 0.0
+        self._report_t = 0.0
+        self._report_target = 0.0
+        self._report_delay = 0.0
+        self._report_clock = time.perf_counter()
 
         self.vars = {
             "input": tk.StringVar(), "output": tk.StringVar(),
@@ -738,22 +877,23 @@ class App(tk.Tk):
         self.PANEL_PATH = (173, 625, 4227 + e, 1241)
         self.FIELD_X1 = FIELD_X1 + e
         self.BROWSE_X0, self.BROWSE_X1 = BROWSE_X0 + e, BROWSE_X1 + e
-        self.PANEL_MODEL = (173, 1298, 1327 + e, 2073)
-        self.COMBO_MODEL = (269, 1479, 1230 + e, 1657)
-        self.COMBO_FORMAT = (781, 1794, 1230 + e, 1972)
-        self.PANEL_SYS = (173, 2131, 1327 + e, 2906)
-        self.LOCK_TAG = (1067 + e, 1319, 1306 + e, 1423)
+        self.PANEL_MODEL = (173, 1298, 1327 + e, 1915)
+        self.COMBO_MODEL = (269, 1431, 1230 + e, 1591)
+        self.COMBO_FORMAT = (781, 1704, 1230 + e, 1864)
+        self.PANEL_SYS = (173, 1971, 1327 + e, 2906)
+        self.LOCK_TAG = (1067 + e, 1326, 1306 + e, 1430)
         self.PANEL_PROG = (1379 + e, 1298, 4227 + e, 1915)
-        self.BAR1 = (1496 + e, 1491, 4107 + e, 1591)
-        self.BAR2 = (1496 + e, 1712, 4107 + e, 1813)
+        self.BAR1 = (1496 + e, 1491, 4112 + e, 1591)
+        self.BAR2 = (1496 + e, 1712, 4112 + e, 1813)
         self.PROG_LABEL_X, self.PROG_VALUE_RIGHT = PROG_LABEL_X + e, PROG_VALUE_RIGHT + e
         self.PANEL_FAIL = (1379 + e, 1971, 3385 + e, 2906)
-        self.FAIL_TITLE_X, self.FAIL_LIST_X = 1489 + e, FAIL_LIST_X + e
+        self.FAIL_TITLE_X, self.FAIL_LIST_X = 1496 + e, FAIL_LIST_X + e
         self.RETRY_BTN = (2075 + e, 2655, 2632 + e, 2833)
         self.EXPORT_BTN = (2700 + e, 2655, 3257 + e, 2833)
         self.PANEL_ACTIONS = (3440 + e, 1971, 4227 + e, 2906)
         self.ACTION_BTNS = tuple((x0 + e, y0, x1 + e, y1) for x0, y0, x1, y1 in ACTION_BTNS)
         self.ICON_X, self.ACTION_TEXT_RIGHT = ICON_X + e, ACTION_TEXT_RIGHT + e
+        self.PERSONAL_BTN = (PERSONAL_BTN[0] + e, PERSONAL_BTN[1], PERSONAL_BTN[2] + e, PERSONAL_BTN[3])
 
     def _refit(self, center=False):
         """Measure text overflow under the current fonts, widen the sheet and
@@ -841,7 +981,7 @@ class App(tk.Tk):
                   FS["title_cn"], INK, tag=tag)
         self.text(self.sx(TITLE_EN_XY[0]), self.sy(TITLE_EN_XY[1]), "Real-ESRGAN GUI", "en_bold",
                   FS["title_en"], INK, tag=tag, latin="en_bold")
-        self._button("personalize", PERSONAL_BTN, "个性化设置", None, WHITE, INK, BLACK, True,
+        self._button("personalize", self.PERSONAL_BTN, "设置", None, WHITE, INK, BLACK, True,
                      centered=True, tag=tag)
 
     # ----------------------------------------------------------------- paths #
@@ -871,7 +1011,7 @@ class App(tk.Tk):
         tag = "g_model"
         self.canvas.delete(tag)
         self._panel(self.PANEL_MODEL, tag)
-        self.text(self.sx(265), self.sy(MODEL_TITLE_CY), "模型选择", "cn_bold", FS["label"], INK, tag=tag)
+        self.text(self.sx(269), self.sy(MODEL_TITLE_CY), "模型选择", "cn_bold", FS["label"], INK, tag=tag)
         self.text(self.sx(SCALE_LABEL_X), self.sy(SCALE_LABEL_CY), "放大倍率", "cn_bold", FS["label"], INK, tag=tag)
         self.text(self.sx(FORMAT_LABEL_X), self.sy(FORMAT_LABEL_CY), "输出格式", "cn_bold", FS["label"], INK, tag=tag)
         for rect, key in ((self.COMBO_MODEL, "drop:model"), (COMBO_SCALE, "drop:scale"),
@@ -910,7 +1050,7 @@ class App(tk.Tk):
         tag = "g_sys"
         self.canvas.delete(tag)
         self._panel(self.PANEL_SYS, tag)
-        self.text(self.sx(266), self.sy(SYS_TITLE_CY), "系统信息", "cn_bold", FS["label"], INK, tag=tag)
+        self.text(self.sx(269), self.sy(SYS_TITLE_CY), "系统信息", "cn_bold", FS["label"], INK, tag=tag)
         for index, runs in enumerate(self._hardware_lines()):
             for col, line in runs:
                 role = "cn_bold" if line in ("系统", "后端", "显卡", "硬盘使用状况") else "cn_regular"
@@ -921,37 +1061,217 @@ class App(tk.Tk):
                           role, FS["sys_body"], INK, tag=tag, latin="en_light")
 
     # ------------------------------------------------------------- progress #
-    def _draw_progress_panel(self):
-        tag = "g_prog"
-        self.canvas.delete(tag)
-        self._panel(self.PANEL_PROG, tag)
-        self.text(self.sx(self.PROG_LABEL_X), self.sy(PROG_LABEL1_CY), "总进度", "cn_bold", FS["label"], INK, tag=tag)
-        self.text(self.sx(self.PROG_LABEL_X), self.sy(PROG_LABEL2_CY), "单张进度", "cn_bold", FS["label"], INK, tag=tag)
-        self._bar_fill_items = {}
-        for name, rect in (("bar1", self.BAR1), ("bar2", self.BAR2)):
-            x0, y0, x1, y1 = self.box(rect)
-            inset = max(1, self.sw(B_BAR))
-            item = self.canvas.create_rectangle(x0 + inset, y0 + inset, x0 + inset, y1 - inset,
-                                                fill=YELLOW, outline=YELLOW, width=0, tags="bar")
-            # Ring drawn last with a transparent interior: the fill lives
-            # underneath, so the border can never be covered by the fill's
-            # edge rows (Tk stroke band renders 1px lower than its rect).
-            self._frame(rect, tag, "", NAVY, B_BAR)
-            self._bar_fill_items[name] = (item, x0 + inset, y0 + inset, x1 - inset, y1 - inset)
-        self._sync_bar_text()
-        self._apply_bars()
-
-    def _sync_bar_text(self):
-        self.canvas.delete("bar_text")
+    def _progress_snapshot(self):
         if self.state_name in ("idle", "error"):
             total_text = "等待开始…"
         else:
             total_text = f"{self._done:,}/{self._total:,}" if self._total else "0/0"
+        return total_text, f"{round(self._item_percent)}%"
+
+    def _draw_progress_panel(self):
+        tag = "g_prog"
+        self.canvas.delete(tag)
+        self._bar_text_key = None  # geometry / view changed: force a text rebuild
+        self._panel(self.PANEL_PROG, tag)
+        t = max(0.0, min(1.0, self._report_t))
+        if t <= 0.0:
+            self._draw_progress_content(tag, 1.0, 0.0, interactive=True)
+            self._sync_bar_text()
+            self._apply_bars()
+            return
+        self.canvas.delete("bar_text")
+        self._bar_fill_items = {}
+        if t < 1.0:
+            # Progress view exits first: 200-ish ms, ease-in feel (Material:
+            # exit sooner than enter) while sliding up and fading out.
+            out = ease_out_cubic(min(1.0, t / 0.55))
+            self._draw_progress_content(tag, 1.0 - out, -42.0 * out, interactive=False)
+        self._draw_report_content(tag, t)
+
+    def _draw_progress_content(self, tag, alpha, dy, interactive):
+        """Draw the two-bar view. interactive=True is the resting progress panel
+        (values are owned by _sync_bar_text); otherwise values are drawn here with
+        colour/geometry interpolation for the completion transition."""
+        if alpha <= 0.002:
+            return
+        ink = INK if interactive else self._mix(WHITE, INK, alpha)
+        self.text(self.sx(self.PROG_LABEL_X), self.sy(PROG_LABEL1_CY + dy), "总进度", "cn_bold",
+                  FS["label"], ink, tag=tag)
+        label2 = "准备进度" if self._preparing else "单张进度"
+        self._bar_label_text = label2
+        self.text(self.sx(self.PROG_LABEL_X), self.sy(PROG_LABEL2_CY + dy), label2, "cn_bold",
+                  FS["label"], ink, tag=(tag, "bar_label2"))
+        total_text, item_text = self._progress_snapshot()
+        if not interactive:
+            total_role = "cn_bold" if any(is_cjk(c) for c in total_text) else "en_light"
+            self.text(self.sx(self.PROG_VALUE_RIGHT), self.sy(PROG_LABEL1_CY + dy), total_text, total_role,
+                      FS["prog_value"], ink, anchor="e", tag=tag,
+                      latin=None if total_role == "cn_bold" else "en_light")
+            self.text(self.sx(self.PROG_VALUE_RIGHT), self.sy(PROG_LABEL2_CY + dy), item_text,
+                      "en_light", FS["prog_value"], ink, anchor="e", tag=tag, latin="en_light")
+        self._bar_fill_items = {}
+        for name, rect in (("bar1", self.BAR1), ("bar2", self.BAR2)):
+            x0, y0, x1, y1 = self.box(rect)
+            if interactive:
+                inset = max(1, self.sw(B_BAR))
+                # Tagged with the panel, not a private tag: every _draw() runs at the
+                # then-current scale, so a fill item that survives one clear leaves a
+                # yellow bar at a stale geometry — visible in the panel gaps once the
+                # window moves/resizes/snap-maximizes (window-move residue).
+                item = self.canvas.create_rectangle(x0 + inset, y0 + inset, x0 + inset, y1 - inset,
+                                                    fill=YELLOW, outline=YELLOW, width=0, tags=tag)
+                # Ring drawn last with a transparent interior: the fill lives
+                # underneath, so the border can never be covered by the fill's
+                # edge rows (Tk stroke band renders 1px lower than its rect).
+                self._frame(rect, tag, "", NAVY, B_BAR)
+                self._bar_fill_items[name] = (item, x0 + inset, y0 + inset, x1 - inset, y1 - inset)
+            else:
+                height = (y1 - y0) * alpha
+                if height < 2:
+                    continue
+                cy = (y0 + y1) / 2 + dy
+                top, bottom = cy - height / 2, cy + height / 2
+                inset = min(max(1.0, self.sw(B_BAR)), max(0.0, height / 2 - 0.5))
+                value = self._bar_total if name == "bar1" else self._bar_item
+                value = max(0.0, min(1.0, value))
+                left, right = x0 + inset, x1 - inset
+                fill = self._mix(WHITE, YELLOW, alpha)
+                if value > 0:
+                    self.canvas.create_rectangle(left, top + inset, left + (right - left) * value, bottom - inset,
+                                                 fill=fill, outline=fill, width=0, tags=tag)
+                ring = self._mix(WHITE, NAVY, alpha)
+                width = max(1, round(self.sw(B_BAR)))
+                self.canvas.create_rectangle(x0 + width / 2, top + width / 2, x1 - width / 2, bottom - width / 2,
+                                             fill="", outline=ring, width=width, tags=tag)
+
+    def _report_metrics(self):
+        report = self._report or {}
+        return [
+            ("生成文件", int(report.get("files", 0)),
+             lambda value: f"{int(round(value))} 个", "本轮新写入"),
+            ("输出大小", float(report.get("bytes", 0.0)), format_size, "本轮输出合计"),
+            ("耗时", float(report.get("elapsed", 0.0)), format_duration, "含准备与处理"),
+        ]
+
+    def _draw_report_content(self, tag, t):
+        """Bauhaus report: a primary-colour status block on the left, three ruled
+        metric columns on the right, a thick rule and the output path below.
+        Everything slides up + fades in in a short stagger, numbers roll up."""
+        report = self._report or {}
+        failed = int(report.get("failed", 0))
+        left, right = self.PROG_LABEL_X, self.PROG_VALUE_RIGHT
+        block_x1 = left + 624.0
+        body_top, body_bottom = 1344.0, 1750.0
+
+        # --- left status block (yellow = all good, red = some failed) ----------
+        r = ease_out_cubic((t - 0.12) / 0.44)
+        if r > 0.002:
+            dy = 28.0 * (1.0 - r)
+            fill = self._mix(WHITE, RED if failed else YELLOW, r)
+            edge = self._mix(WHITE, BLACK, r)
+            ink = self._mix(fill, WHITE, r) if failed else self._mix(WHITE, INK, r)
+            glyph_inner = self._mix(fill, WHITE, r)
+            x0, y0, x1, y1 = self.box((left, body_top, block_x1, body_bottom))
+            slide = self.sw(dy)
+            # Borderless colour block: the bold fill itself anchors the report
+            # (the black frame around the whole progress panel is enough).
+            self.canvas.create_rectangle(x0, y0 + slide, x1, y1 + slide,
+                                         fill=fill, outline="", width=0, tags=tag)
+            self.text(self.sx(left + 44), self.sy(1412 + dy), "任务报告", "cn_bold",
+                      FS["report_label"], ink, tag=tag)
+            # geometric status glyph, echoing the logo's circle / triangle
+            cx, cy = block_x1 - 44 - 42, 1412 + dy
+            if failed:
+                outer = ((cx, cy - 46), (cx - 44, cy + 36), (cx + 44, cy + 36))
+                inner = ((cx, cy - 28), (cx - 27, cy + 24), (cx + 27, cy + 24))
+                for points, colour in ((outer, edge), (inner, ink)):
+                    flat = []
+                    for px, py in points:
+                        flat.extend((self.sx(px), self.sy(py)))
+                    self.canvas.create_polygon(*flat, fill=colour, outline=colour, width=0, tags=tag)
+            else:
+                for radius, colour in ((42, edge), (32, glyph_inner)):
+                    self.canvas.create_oval(self.sx(cx - radius), self.sy(cy - radius),
+                                            self.sx(cx + radius), self.sy(cy + radius),
+                                            fill=colour, outline=colour, width=0, tags=tag)
+            big = "部分失败" if failed else "全部成功"
+            self.text(self.sx(left + 44), self.sy(1565 + dy), big, "cn_heavy", FS["report_big"], ink, tag=tag)
+            sub = (f"{round(failed * r) if r < 0.999 else failed} 张失败") if failed else "本轮处理完成"
+            self.text(self.sx(left + 44), self.sy(1680 + dy), sub, "cn_bold", FS["report_sub"], ink, tag=tag)
+
+        # --- right metric columns with black rules and subtle captions ---------
+        metrics = self._report_metrics()
+        metrics_left = block_x1 + 56.0
+        col_w = (right - metrics_left) / len(metrics)
+        for index, (label, raw, formatter, caption) in enumerate(metrics):
+            r = ease_out_cubic((t - 0.24 - 0.07 * index) / 0.42)
+            if r <= 0.002:
+                continue
+            dy = 24.0 * (1.0 - r)
+            x = metrics_left + col_w * index + (26.0 if index else 0.0)
+            if index:
+                rule_x = metrics_left + col_w * index
+                rule_colour = self._mix(WHITE, BLACK, r)
+                self.canvas.create_rectangle(self.sx(rule_x - 4), self.sy(1392 + dy),
+                                             self.sx(rule_x + 4), self.sy(1716 + dy),
+                                             fill=rule_colour, outline=rule_colour, width=0, tags=tag)
+            ink = self._mix(WHITE, INK, r)
+            self.text(self.sx(x), self.sy(1440 + dy), label, "cn_bold", FS["report_label"], ink, tag=tag)
+            shown = formatter(raw) if r >= 0.999 else formatter(raw * r)
+            limit = self.sw(col_w - 64)
+            self.text(self.sx(x), self.sy(1575 + dy),
+                      self._fit(shown, "cn_bold", FS["report_value"], limit, latin="en_bold"),
+                      "cn_bold", FS["report_value"], ink, tag=tag, latin="en_bold")
+            self.text(self.sx(x), self.sy(1685 + dy),
+                      self._fit(caption, "cn_regular", FS["report_hint"], limit, latin="en_light"),
+                      "cn_regular", FS["report_hint"], self._mix(WHITE, DISABLED_INK, r),
+                      tag=tag, latin="en_light")
+
+        # --- thick rule grows from the left, then the output path --------------
+        r = ease_out_cubic((t - 0.44) / 0.36)
+        if r > 0.002:
+            rule_y = 1784.0
+            rule_colour = self._mix(WHITE, BLACK, r)
+            self.canvas.create_rectangle(self.sx(left), self.sy(rule_y - 4),
+                                         self.sx(left + (right - left) * r), self.sy(rule_y + 4),
+                                         fill=rule_colour, outline=rule_colour, width=0, tags=tag)
+            dy = 16.0 * (1.0 - r)
+            out = report.get("output") or ""
+            footer = f"输出：{out}" if out else "输出：—"
+            self.text(self.sx(left), self.sy(1840 + dy),
+                      self._fit(footer, "cn_regular", FS["report_foot"], self.sw(right - left), latin="en_light"),
+                      "cn_regular", FS["report_foot"], self._mix(WHITE, DISABLED_INK, r),
+                      tag=tag, latin="en_light")
+        self._raise_frames()
+
+    def _sync_bar_label(self):
+        """Second bar doubles as preparation progress: its label follows the phase."""
+        if self._report_t > 0.001:
+            return
+        label = "准备进度" if self._preparing else "单张进度"
+        if label == self._bar_label_text and self.canvas.find_withtag("bar_label2"):
+            return
+        self._bar_label_text = label
+        self.canvas.delete("bar_label2")
+        self.text(self.sx(self.PROG_LABEL_X), self.sy(PROG_LABEL2_CY), label, "cn_bold", FS["label"], INK,
+                  tag=("g_prog", "bar_label2"))
+        self._raise_frames()
+
+    def _sync_bar_text(self):
+        if self._report_t > 0.001:
+            return
+        self._sync_bar_label()
+        total_text, item_text = self._progress_snapshot()
+        key = (total_text, item_text)
+        if key == self._bar_text_key and self.canvas.find_withtag("bar_text"):
+            return
+        self._bar_text_key = key
+        self.canvas.delete("bar_text")
         total_role = "cn_bold" if any(is_cjk(c) for c in total_text) else "en_light"
         self.text(self.sx(self.PROG_VALUE_RIGHT), self.sy(PROG_LABEL1_CY), total_text, total_role,
                   FS["prog_value"], INK, anchor="e", tag="bar_text",
                   latin=None if total_role == "cn_bold" else "en_light")
-        self.text(self.sx(self.PROG_VALUE_RIGHT), self.sy(PROG_LABEL2_CY), f"{round(self._item_percent)}%",
+        self.text(self.sx(self.PROG_VALUE_RIGHT), self.sy(PROG_LABEL2_CY), item_text,
                   "en_light", FS["prog_value"], INK, anchor="e", tag="bar_text", latin="en_light")
         self._raise_frames()
 
@@ -975,6 +1295,16 @@ class App(tk.Tk):
     def _draw_failed_list(self):
         self.canvas.delete("list")
         if not self.failed:
+            # Empty state: the panel is large, so a blank white slab reads as
+            # broken. Muted hint text (same palette as disabled buttons) keeps
+            # the layout stable without adding a new visual language.
+            cx = (self.PANEL_FAIL[0] + self.PANEL_FAIL[2]) / 2
+            cy = (self.PANEL_FAIL[1] + self.PANEL_FAIL[3]) / 2
+            self.text(self.sx(cx), self.sy(cy + 36), "暂无失败文件", "cn_regular", FS["fail_item"],
+                      DISABLED_INK, anchor="center", tag="list", latin="en_light")
+            self.text(self.sx(cx), self.sy(cy + 126), "处理失败的文件会显示在这里", "cn_regular", FS["fail_hint"],
+                      DISABLED_INK, anchor="center", tag="list", latin="en_light")
+            self._raise_frames()
             return
         for index, path in enumerate(self._visible_failed()):
             column, row = divmod(index, FAIL_ROWS)
@@ -1201,8 +1531,11 @@ class App(tk.Tk):
             return
         tag = "settings"
         self._panel(PANEL_SETTINGS, tag)
-        self.text(self.sx(SET_TITLE_XY[0]), self.sy(SET_TITLE_XY[1]), "个性化设置", "cn_bold",
+        self.text(self.sx(SET_TITLE_XY[0]), self.sy(SET_TITLE_XY[1]), "设置", "cn_bold",
                   FS["label"], INK, tag=tag)
+        # Version sits top-right, flush with the font fields' right edge.
+        self.text(self.sx(SET_CN_COMBO[2]), self.sy(SET_TITLE_XY[1]), f"版本 v{APP_VERSION}",
+                  "cn_bold", FS["value"], INK, anchor="e", tag=tag, latin="en_bold")
         for label, key, rect, script in (("中文字体", "setcn", SET_CN_COMBO, "cn"),
                                          ("西文字体", "seten", SET_EN_COMBO, "en")):
             self.text(self.sx(rect[0]), self.sy(SET_CN_LABEL_CY if key == "setcn" else SET_EN_LABEL_CY),
@@ -1550,9 +1883,14 @@ class App(tk.Tk):
         self._list_offset = 0
         self.running, self.cancel, self.paused = True, False, False
         self.pause_requested.clear()
+        self._run_started = time.perf_counter()
+        self._run_result = {}
+        self._report_target = 0.0
+        self._report_delay = 0.0
         self._done, self._total, self._item_percent = 0, len(images), 0
         self._bar_total = self._bar_item = 0.0
         self._bar_total_target = self._bar_item_target = 0.0
+        self._preparing = False
         self._set_state("running")
         source = Path(self.task_snapshot["input"])
         target = Path(self.task_snapshot["output"])
@@ -1568,12 +1906,58 @@ class App(tk.Tk):
             return
         self._begin_run(list(self.failed))
 
+    def _prepare_alpha_inputs(self, batch, names, output_dir, fmt, alpha_flags):
+        """Temporary engine input dir for a folder containing alpha PNGs.
+
+        Alpha PNGs are written out as RGB (opaque ones losslessly; transparent
+        ones get their alpha back afterwards). Every other file is hard-linked
+        when the volume allows it, else copied, so the engine still receives
+        one directory and one process per folder. Returns (temp_dir,
+        alpha_jobs); temp_dir is None when the user cancelled while preparing.
+        """
+        temp_dir = Path(tempfile.mkdtemp(prefix=".realesrgan_in_", dir=str(output_dir)))
+        alpha_jobs = []
+        last_emit = 0.0
+        label = batch[0].parent.name if batch else ""
+        try:
+            for index, (image, name, alpha) in enumerate(zip(batch, names, alpha_flags), start=1):
+                pause_requested = getattr(self, "pause_requested", None)
+                while pause_requested is not None and pause_requested.is_set() and not self.cancel:
+                    threading.Event().wait(0.15)
+                if self.cancel:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    return None, []
+                target = temp_dir / image.name
+                if alpha:
+                    opaque = rgb_copy_without_alpha(image, target)
+                    if not opaque and fmt in ("png", "webp"):
+                        alpha_jobs.append((output_dir / name, image))
+                else:
+                    try:
+                        os.link(image, target)
+                    except OSError:
+                        shutil.copy2(image, target)
+                now = time.monotonic()
+                if index == len(batch) or now - last_emit >= 0.25:
+                    # `prepare` events drive the second (single-image) bar as
+                    # preparation progress; the total bar stays completed/total.
+                    self.events.put(("prepare", index, len(batch),
+                                     f"准备中：{label}（{index}/{len(batch)}）"))
+                    last_emit = now
+        except BaseException:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        return temp_dir, alpha_jobs
+
     def _run_batches(self, images, source, target, model, scale):
         fmt = getattr(self, "task_snapshot", {}).get("format", "png")
         # Only outputs written by THIS run count: re-running onto a folder with
         # leftover outputs must not pop the whole queue in the first engine
         # lines (total bar showed 100% while the engine was still working).
         run_started = time.time()
+        run_perf = getattr(self, "_run_started", time.perf_counter())
+        generated_files = 0
+        generated_bytes = 0
 
         def fresh(path):
             # ponytail: FAT mtime granularity (2s) is the ceiling — NTFS (the
@@ -1584,11 +1968,15 @@ class App(tk.Tk):
                 return False
 
         failed = []
-        folders = sorted({image.parent for image in images})
+        # One pass groups the batch by folder (the old per-folder comprehension
+        # rescanned every image: O(folders × images) for no reason).
+        buckets = {}
+        for image in images:
+            buckets.setdefault(image.parent, []).append(image)
         completed = 0
         total = len(images)
-        for folder in folders:
-            batch = [image for image in images if image.parent == folder and image.suffix.lower() in IMAGE_EXTS]
+        for folder in sorted(buckets):
+            batch = [image for image in buckets[folder] if image.suffix.lower() in IMAGE_EXTS]
             if not batch:
                 continue
             if self.cancel:
@@ -1597,12 +1985,34 @@ class App(tk.Tk):
             names = [f"{(target / image.relative_to(source)).with_suffix('').name}.{fmt}" for image in batch]
             output_dir = target / folder.relative_to(source)
             output_dir.mkdir(parents=True, exist_ok=True)
-            command = [str(ENGINE), "-i", str(folder), "-o", str(output_dir), "-n", model,
+            # Alpha PNGs break the engine on NVIDIA (black output, exit 0). Feed
+            # it RGB copies; only folders that actually contain alpha pay the
+            # copy/convert cost.
+            alpha_flags = [png_has_alpha(image) for image in batch]
+            prepared_dir = None
+            alpha_jobs = []
+            if any(alpha_flags):
+                self.events.put(("prepare", 0, len(batch), f"准备中：{folder.name}"))
+                try:
+                    prepared_dir, alpha_jobs = self._prepare_alpha_inputs(
+                        batch, names, output_dir, fmt, alpha_flags)
+                except Exception:
+                    prepared_dir, alpha_jobs = None, []
+                    failed.extend(batch)
+                    continue
+                if prepared_dir is None:  # cancelled during preparation
+                    failed.extend(batch)
+                    break
+            input_dir = prepared_dir if prepared_dir is not None else folder
+            command = [str(ENGINE), "-i", str(input_dir), "-o", str(output_dir), "-n", model,
                        "-s", scale, "-m", str(MODEL_DIR), "-f", fmt]
             finished = 0
             current = 0.0
             pending = list(range(len(names)))
             cursor = 0
+            last_emit = 0.0
+            last_finished = 0
+            gpu_failed = False
             try:
                 process = subprocess.Popen(command, cwd=ENGINE_DIR, stdout=subprocess.PIPE,
                                            stderr=subprocess.STDOUT,
@@ -1617,7 +2027,13 @@ class App(tk.Tk):
                     while pause_requested is not None and pause_requested.is_set() and not self.cancel:
                         self.events.put(("status", "暂停中…"))
                         threading.Event().wait(0.15)
-                    match = re.search(r"(\d+(?:\.\d+)?)%", line)
+                    if any(marker in line for marker in ENGINE_FAILURE_MARKERS):
+                        # The engine exits 0 after losing the Vulkan device and
+                        # writes black images: do not count those as success.
+                        gpu_failed = True
+                        process.kill()
+                        break
+                    match = PERCENT_RE.search(line)
                     if match:
                         # ponytail: the engine prints one line per tile (~24us per is_file
                         # on Windows, thousands of lines per run), so walk the outputs we
@@ -1642,24 +2058,79 @@ class App(tk.Tk):
                         # image: the item bar tracks the image in flight, not the batch.
                         percent = float(match.group(1))
                         current = percent if percent == 0 else max(current, percent)
-                        self.events.put(("progress", completed + finished, total, round(current),
-                                         f"处理中：{folder.name}（{finished}/{len(batch)} 张，当前 {round(current)}%）"))
+                        # Coalesce the per-tile stream (~70k lines/run): one
+                        # event per tile used to starve the Tk thread and freeze
+                        # the window. Always keep 0.00% (image change) and
+                        # finished changes; otherwise update at ~12 Hz.
+                        now = time.monotonic()
+                        if percent == 0 or finished != last_finished or now - last_emit >= PROGRESS_INTERVAL:
+                            self.events.put(("progress", completed + finished, total, round(current),
+                                             f"处理中：{folder.name}（{finished}/{len(batch)} 张，当前 {round(current)}%）"))
+                            last_emit = now
+                            last_finished = finished
                     if "gpu" in line.lower() or "vulkan" in line.lower() or "device" in line.lower():
                         self.hardware_info = line.strip()
                 result = process.wait(timeout=3600)
-                # Same freshness rule for the failure audit: a leftover output
-                # the engine never overwrote was NOT produced by this run.
-                present = {item.name for item in output_dir.iterdir() if fresh(item)}
-                missing = [image for image, name in zip(batch, names)
-                           if name not in present and f"{name}.png" not in present]
-                failed.extend(batch if result != 0 else missing)
+                if gpu_failed:
+                    failed.extend(batch)
+                    self.events.put(("progress", completed, total, 0.0, f"处理失败：{folder.name}"))
+                else:
+                    # Same freshness rule for the failure audit: a leftover output
+                    # the engine never overwrote was NOT produced by this run.
+                    present_paths = {item.name: item for item in output_dir.iterdir()
+                                     if item.is_file() and fresh(item)}
+                    present = set(present_paths)
+                    missing = [image for image, name in zip(batch, names)
+                               if name not in present and f"{name}.png" not in present]
+                    if result != 0:
+                        failed.extend(batch)
+                        missing = list(batch)  # nothing from a failed process counts
+                    else:
+                        failed.extend(missing)
+                    # Real transparency lost by the RGB detour: put the original
+                    # alpha back on outputs this run freshly wrote.
+                    restore_failed = []
+                    for result_path, original in alpha_jobs:
+                        if not fresh(result_path):
+                            continue
+                        try:
+                            restore_alpha(original, result_path, fmt)
+                        except Exception:
+                            restore_failed.append(original)
+                    failed.extend(item for item in restore_failed if item not in failed)
+                    if result == 0:
+                        # Report stats: count/size the outputs this run actually wrote
+                        # (fresh files only; stale or missing ones are not "generated").
+                        for image, name in zip(batch, names):
+                            if image in missing or image in restore_failed:
+                                continue
+                            path = present_paths.get(name)
+                            if path is None and fmt != "png":
+                                path = present_paths.get(f"{name}.png")
+                            if path is None:
+                                continue
+                            try:
+                                size = path.stat().st_size
+                            except OSError:
+                                size = 0
+                            generated_files += 1
+                            generated_bytes += size
             except (OSError, subprocess.SubprocessError):
                 failed.extend(batch)
-            self.process = None
+            finally:
+                self.process = None
+                if prepared_dir is not None:
+                    shutil.rmtree(prepared_dir, ignore_errors=True)
             if self.cancel:
                 break
             completed += len(batch)
             self.events.put(("progress", completed, total, 100.0, f"完成：{folder.name}"))
+        self._run_result = {
+            "files": generated_files,
+            "bytes": generated_bytes,
+            "elapsed": max(0.0, time.perf_counter() - run_perf),
+            "total": total,
+        }
         return failed
 
     def _toggle_pause(self):
@@ -1689,15 +2160,26 @@ class App(tk.Tk):
         self._done = self._total = self._item_percent = 0
         self._bar_total = self._bar_item = 0.0
         self._bar_total_target = self._bar_item_target = 0.0
+        self._preparing = False
+        self._report_t = 0.0
+        self._report_target = 0.0
+        self._report_delay = 0.0
         self.state_name = "error"
         self._apply_bars()
         self._set_state("error")
+        self._draw_progress_panel()
         self._show_overlay("错误", detail)
 
     def _ignore_failed(self):
         self.failed = []
         self._list_offset = 0
+        self._done = self._total = self._item_percent = 0
+        self._bar_total = self._bar_item = 0.0
+        self._bar_total_target = self._bar_item_target = 0.0
+        self._report_target = 0.0
+        self._report_delay = 0.0
         self._set_state("idle")
+        self._apply_bars()
 
     def _export_failed(self):
         if not self.failed or self.exporting:
@@ -1712,13 +2194,19 @@ class App(tk.Tk):
 
         def work():
             copied = 0
+            last_emit = 0.0
             for index, image in enumerate(images, start=1):
                 try:
                     shutil.copy2(image, destination / image.name)
                     copied += 1
                 except OSError:
                     pass
-                self.events.put(("export", index, len(images), copied))
+                # Same flood guard as progress: copying a long failure list can
+                # emit hundreds of overlay redraws in a burst.
+                now = time.monotonic()
+                if index == len(images) or now - last_emit >= PROGRESS_INTERVAL:
+                    self.events.put(("export", index, len(images), copied))
+                    last_emit = now
             self.events.put(("export_done", copied, len(images)))
 
         threading.Thread(target=work, daemon=True).start()
@@ -1751,7 +2239,7 @@ class App(tk.Tk):
             if px0 <= x <= px1 and py0 <= y <= py1:
                 return ("settings", None)
             return ("settings_close", None)
-        if self._in(x, y, PERSONAL_BTN):
+        if self._in(x, y, self.PERSONAL_BTN):
             return ("button", "personalize")
         if self._editable():
             for kind, (top, bottom) in zip(("input", "output"), PATH_ROWS):
@@ -1918,74 +2406,107 @@ class App(tk.Tk):
                 self._load_hardware()
 
     # ----------------------------------------------------------------- tick #
+    def _drain_events(self):
+        """Apply a bounded slice of worker events per frame.
+
+        The old loop drained until the queue was empty. With one progress event
+        per engine tile line that could run for the whole task without
+        returning to Tk (Windows: Not Responding). Cap both count and time; the
+        rest waits for the next 16 ms frame, in order.
+        """
+        deadline = time.perf_counter() + EVENT_BUDGET
+        for _ in range(EVENT_BATCH):
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                return
+            self._handle_event(event)
+            if time.perf_counter() >= deadline:
+                return
+
     def _tick(self):
         try:
-            while True:
-                self._handle_event(self.events.get_nowait())
-        except queue.Empty:
-            pass
+            self._drain_events()
 
-        self._disk_clock += 1
-        if self._disk_clock >= 120:  # ~2s at 16ms
-            self._disk_clock = 0
-            self._refresh_disk()
+            self._disk_clock += 1
+            if self._disk_clock >= 120:  # ~2s at 16ms
+                self._disk_clock = 0
+                self._refresh_disk()
 
-        dirty = False
-        for name in ("start", "pause", "cancel", "retry", "export",
-                     "personalize", "upload", "close_set"):
-            target = 1.0 if self._hover == name else 0.0
-            current = self._hover_t.get(name, 0.0)
-            if abs(current - target) > 0.004:
-                self._hover_t[name] = current + (target - current) * 0.28
-                self._tint_button(name, self._hover_t[name])
-            elif current != target:
-                self._hover_t[name] = target
-                self._tint_button(name, target)
+            dirty = False
+            for name in ("start", "pause", "cancel", "retry", "export",
+                         "personalize", "upload", "close_set"):
+                target = 1.0 if self._hover == name else 0.0
+                current = self._hover_t.get(name, 0.0)
+                if abs(current - target) > 0.004:
+                    self._hover_t[name] = current + (target - current) * 0.28
+                    self._tint_button(name, self._hover_t[name])
+                elif current != target:
+                    self._hover_t[name] = target
+                    self._tint_button(name, target)
 
-        for kind in ("input", "output", "model", "scale", "format"):
-            key = f"drop:{kind}"
-            target = 1.0 if self._hover == key else 0.0
-            current = self._hover_t.get(key, 0.0)
-            if abs(current - target) > 0.004:
-                self._hover_t[key] = current + (target - current) * 0.28
-                self._tint_arrow(key, self._hover_t[key])
-            elif current != target:
-                self._hover_t[key] = target
-                self._tint_arrow(key, target)
+            for kind in ("input", "output", "model", "scale", "format"):
+                key = f"drop:{kind}"
+                target = 1.0 if self._hover == key else 0.0
+                current = self._hover_t.get(key, 0.0)
+                if abs(current - target) > 0.004:
+                    self._hover_t[key] = current + (target - current) * 0.28
+                    self._tint_arrow(key, self._hover_t[key])
+                elif current != target:
+                    self._hover_t[key] = target
+                    self._tint_arrow(key, target)
 
-        # Rise: exponential chase (target itself creeps with the engine, so
-        # this reads as a smooth climb). Per-image fall: hard cut — a paced
-        # sweep while the next image's target already climbs again reads as
-        # the bar jumping (乱跳).
-        for attr, target_attr in (("_bar_total", "_bar_total_target"),
-                                  ("_bar_item", "_bar_item_target")):
-            current, target = getattr(self, attr), getattr(self, target_attr)
-            delta = target - current
-            if attr == "_bar_item" and delta < 0:
-                setattr(self, attr, target)
-                dirty = True
-            elif abs(delta) > 0.0008:
-                step = delta * 0.2 if delta > 0 else max(delta, -0.04)
-                setattr(self, attr, current + step)
-                dirty = True
-            elif delta:
-                setattr(self, attr, target)
-                dirty = True
-        if dirty:
-            self._apply_bars()
+            # Rise: exponential chase (target itself creeps with the engine, so
+            # this reads as a smooth climb). Per-image fall: hard cut — a paced
+            # sweep while the next image's target already climbs again reads as
+            # the bar jumping (乱跳).
+            for attr, target_attr in (("_bar_total", "_bar_total_target"),
+                                      ("_bar_item", "_bar_item_target")):
+                current, target = getattr(self, attr), getattr(self, target_attr)
+                delta = target - current
+                if attr == "_bar_item" and delta < 0:
+                    setattr(self, attr, target)
+                    dirty = True
+                elif abs(delta) > 0.0008:
+                    step = delta * 0.2 if delta > 0 else max(delta, -0.04)
+                    setattr(self, attr, current + step)
+                    dirty = True
+                elif delta:
+                    setattr(self, attr, target)
+                    dirty = True
+            if dirty:
+                self._apply_bars()
 
-        if self._drop and self._drop_t < 1.0:
-            self._drop_t = min(1.0, self._drop_t + 0.22)
-            self._draw_dropdown()
+            # Completion choreography: bars settle at 100% for REPORT_DELAY, then
+            # the progress view exits while the report slides/fades in. Starting a
+            # new run reverses the same curve (report exits, progress enters).
+            now = time.perf_counter()
+            dt = min(0.05, max(0.0, now - self._report_clock))
+            self._report_clock = now
+            if self._report_delay > 0.0:
+                self._report_delay = max(0.0, self._report_delay - dt)
+            elif self._report_t != self._report_target:
+                step = dt / REPORT_ANIM if REPORT_ANIM > 0 else 1.0
+                if self._report_t < self._report_target:
+                    self._report_t = min(self._report_target, self._report_t + step)
+                else:
+                    self._report_t = max(self._report_target, self._report_t - step)
+                self._draw_progress_panel()
 
-        if abs(self._overlay_t - self._overlay_want) > 0.01:
-            self._overlay_t += (self._overlay_want - self._overlay_t) * 0.24
-            self._draw_overlay()
-        elif self._overlay_t != self._overlay_want:
-            self._overlay_t = self._overlay_want
-            self._draw_overlay()
+            if self._drop and self._drop_t < 1.0:
+                self._drop_t = min(1.0, self._drop_t + 0.22)
+                self._draw_dropdown()
 
-        self.after(16, self._tick)
+            if abs(self._overlay_t - self._overlay_want) > 0.01:
+                self._overlay_t += (self._overlay_want - self._overlay_t) * 0.24
+                self._draw_overlay()
+            elif self._overlay_t != self._overlay_want:
+                self._overlay_t = self._overlay_want
+                # Settle frame repaints everything: the shrink sweep leaves stale
+                # edge scanlines behind (Tk dirty-region bug, cf. §9 ghost border).
+                self._draw()
+        finally:
+            self.after(16, self._tick)
 
     def _tint_button(self, name, value):
         data = self._btn_items.get(name)
@@ -2019,6 +2540,11 @@ class App(tk.Tk):
         return "#%02x%02x%02x" % tuple(int(a[index] + (b[index] - a[index]) * ratio) for index in range(3))
 
     # -------------------------------------------------------------- events #
+    def _set_title(self, text):
+        if text != self._last_title:
+            self._last_title = text
+            self.title(text)
+
     def _notify(self, body):
         """Completion ping through the OS notification framework; silently
         nothing where the system has none (non-Windows, or shell refusal)."""
@@ -2035,11 +2561,22 @@ class App(tk.Tk):
         kind = event[0]
         if kind == "progress":
             _, done, total, percent, text = event
+            self._preparing = False
             self._done, self._total, self._item_percent = done, total, percent
             self._bar_total_target = done / total if total else 0.0
             self._bar_item_target = percent / 100.0
             self.status_var.set(text)
-            self.title(f"Real-ESRGAN GUI — {text}")
+            self._set_title(f"Real-ESRGAN GUI — {text}")
+            self._sync_bar_text()
+        elif kind == "prepare":
+            # Preparation doubles the single-image bar: item percent = prepared
+            # files / folder batch; total bar and _done/_total stay untouched.
+            _, index, count, text = event
+            self._preparing = True
+            self._item_percent = round(100.0 * index / count) if count else 0
+            self._bar_item_target = index / count if count else 0.0
+            self.status_var.set(text)
+            self._set_title(f"Real-ESRGAN GUI — {text}")
             self._sync_bar_text()
         elif kind == "status":
             self.status_var.set(event[1])
@@ -2061,22 +2598,39 @@ class App(tk.Tk):
         else:
             _, failed, cancelled = event
             self.running = False
+            self._preparing = False
+            result = dict(getattr(self, "_run_result", {}) or {})
+            snapshot = self.task_snapshot if isinstance(self.task_snapshot, dict) else {}
+            self._report = {
+                "files": int(result.get("files", 0)),
+                "bytes": float(result.get("bytes", 0.0)),
+                "elapsed": float(result.get("elapsed", 0.0)),
+                "failed": len(failed),
+                "output": str(snapshot.get("output", "")),
+            }
+            self._report_clock = time.perf_counter()
             self.failed = [Path(item) for item in failed]
             self._list_offset = 0
             self._item_percent = 100 if not cancelled else 0
             if cancelled:
                 self._bar_item_target = 0.0
+                self._report_target = 0.0
+                self._report_delay = 0.0
                 self.status_var.set("已取消")
-                self.title("Real-ESRGAN GUI — 已取消")
+                self._set_title("Real-ESRGAN GUI — 已取消")
                 self._set_state("idle")
             elif self.failed:
                 self.status_var.set(f"完成，{len(self.failed)} 张失败")
-                self.title(f"Real-ESRGAN GUI — 完成（{len(self.failed)} 张失败）")
+                self._set_title(f"Real-ESRGAN GUI — 完成（{len(self.failed)} 张失败）")
+                self._report_target = 1.0
+                self._report_delay = REPORT_DELAY
                 self._set_state("done_failed")
             else:
                 self._bar_item_target = 1.0
                 self.status_var.set("处理完成")
-                self.title("Real-ESRGAN GUI — 处理完成")
+                self._set_title("Real-ESRGAN GUI — 处理完成")
+                self._report_target = 1.0
+                self._report_delay = REPORT_DELAY
                 self._set_state("done")
             self._sync_bar_text()
             if not cancelled:
@@ -2085,17 +2639,31 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     if "--check" in sys.argv:  # layout self-check: python gui.py --check
+        def grid_ok(app):
+            e = app._extra
+            assert app.PANEL_PROG[0] - app.PANEL_MODEL[2] == 52, "column gap as drawn"
+            assert app.PANEL_ACTIONS[0] - app.PANEL_FAIL[2] == 55
+            assert app.PANEL_MODEL[3] == app.PANEL_PROG[3] == 1915, "row 2 bottoms aligned"
+            assert app.PANEL_SYS[1] == app.PANEL_FAIL[1] == app.PANEL_ACTIONS[1] == 1971, "row 3 tops aligned"
+            assert app.PANEL_SYS[3] == app.PANEL_FAIL[3] == app.PANEL_ACTIONS[3] == 2906, "bottom row aligned"
+            assert app.PANEL_MODEL[1] - app.PANEL_PATH[3] == 57, "row gap 1"
+            assert app.PANEL_SYS[1] - app.PANEL_MODEL[3] == 56, "row gap 2"
+            right = 4112 + e
+            assert (app.PERSONAL_BTN[2] == app.BROWSE_X1 == app.PROG_VALUE_RIGHT
+                    == app.BAR1[2] == app.BAR2[2] == app.ACTION_BTNS[0][2] == right), "right content spine"
+            assert (app.PROG_LABEL_X == app.BAR1[0] == app.BAR2[0]
+                    == app.FAIL_TITLE_X == app.FAIL_LIST_X == 1496 + e), "progress/fail left spine"
+            assert app.COMBO_MODEL[0] == 269 and SCALE_LABEL_X == 269 and COMBO_FORMAT[0] == FORMAT_LABEL_X == 781
+
         app = App()
         app.update()
         base = app._last_fit[0]
-        assert app.PANEL_PROG[0] - app.PANEL_MODEL[2] == 52, "column gap as drawn"
-        assert app.PANEL_ACTIONS[0] - app.PANEL_FAIL[2] == 55
+        grid_ok(app)
         app.vars["input"].set("D:\\数据\\" + "很长很长的文件夹名称" * 15)
         app._refit()
         assert app._extra > 0, "long text must widen the sheet"
         assert app._last_fit[0] > base, "window must grow with the sheet"
-        assert app.PANEL_PROG[0] - app.PANEL_MODEL[2] == 52, "gaps survive widening"
-        assert app.PANEL_ACTIONS[0] - app.PANEL_FAIL[2] == 55
+        grid_ok(app)
         assert app.PANEL_PATH[2] == app.PANEL_ACTIONS[2], "outer edges stay aligned"
         print(f"refit OK: window {base} -> {app._last_fit[0]} px, extra {app._extra}")
         app.destroy()

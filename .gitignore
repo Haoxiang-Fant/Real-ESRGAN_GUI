@@ -1,0 +1,14 @@
+# 打包产物（通过 GitHub Releases 发布，不入库）
+release/
+
+# 内部交接与开发资料（机器路径、开发过程细节、设计稿、测试脚本）
+HANDOFF.md
+dev/
+
+# Python 运行产物
+__pycache__/
+*.pyc
+
+# PyInstaller 构建中间产物
+build/
+dist/
